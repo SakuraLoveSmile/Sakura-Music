@@ -89,10 +89,14 @@ class _PlaybackProgressBarState extends State<_PlaybackProgressBar> {
     return null;
   }
 
-  double? get _progress {
+  double get _progress {
     final duration = _effectiveDuration;
     if (duration == null) {
-      return null;
+      // Sources without a usable duration (internet radio, missing metadata)
+      // get a deterministic empty track: an indeterminate value would make
+      // LinearProgressIndicator repeat its internal animation controller and
+      // keep scheduling frames on static pages.
+      return 0.0;
     }
     final rawPosition = _snapshot?.position ?? Duration.zero;
     final position = rawPosition < Duration.zero
