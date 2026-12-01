@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,7 +12,6 @@ import '../../l10n/l10n.dart';
 import '../shared/media_widgets.dart';
 import 'queue_panel.dart';
 import 'sleep_timer_sheet.dart';
-import 'smooth_position_builder.dart';
 
 typedef _MiniPlayerState = ({
   PlayableItem? item,
@@ -21,31 +22,101 @@ typedef _MiniPlayerState = ({
   double volume,
 });
 
-class _PlaybackProgressBar extends StatelessWidget {
+/// Progress bar that only follows the audio service's throttled snapshots.
+///
+/// The mini player stays visible on static pages such as `/artists`, so it must
+/// not interpolate the position with a per-frame ticker: it rebuilds only when
+/// a new snapshot arrives and renders that snapshot's position against its
+/// duration.
+class _PlaybackProgressBar extends StatefulWidget {
   const _PlaybackProgressBar({required this.service, required this.duration});
 
   final AudioPlayerService service;
   final Duration? duration;
 
   @override
+  State<_PlaybackProgressBar> createState() => _PlaybackProgressBarState();
+}
+
+class _PlaybackProgressBarState extends State<_PlaybackProgressBar> {
+  StreamSubscription<PlayerSnapshot>? _subscription;
+  PlayerSnapshot? _snapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapshot = widget.service.currentSnapshot;
+    _subscribe(widget.service);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PlaybackProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service) {
+      unawaited(_subscription?.cancel());
+      _snapshot = widget.service.currentSnapshot;
+      _subscribe(widget.service);
+    }
+  }
+
+  void _subscribe(AudioPlayerService service) {
+    _subscription = service.snapshot.listen(_onSnapshot);
+  }
+
+  void _onSnapshot(PlayerSnapshot snapshot) {
+    if (!mounted) {
+      return;
+    }
+    final previous = _snapshot;
+    if (previous != null &&
+        previous.position == snapshot.position &&
+        previous.duration == snapshot.duration) {
+      _snapshot = snapshot;
+      return;
+    }
+    setState(() => _snapshot = snapshot);
+  }
+
+  Duration? get _effectiveDuration {
+    final snapshotDuration = _snapshot?.duration;
+    if (snapshotDuration != null && snapshotDuration > Duration.zero) {
+      return snapshotDuration;
+    }
+    final fallback = widget.duration;
+    if (fallback != null && fallback > Duration.zero) {
+      return fallback;
+    }
+    return null;
+  }
+
+  double? get _progress {
+    final duration = _effectiveDuration;
+    if (duration == null) {
+      return null;
+    }
+    final rawPosition = _snapshot?.position ?? Duration.zero;
+    final position = rawPosition < Duration.zero
+        ? Duration.zero
+        : (rawPosition > duration ? duration : rawPosition);
+    return (position.inMilliseconds / duration.inMilliseconds)
+        .clamp(0, 1)
+        .toDouble();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return SmoothPositionBuilder(
-      service: service,
-      duration: duration,
-      builder: (context, position, controls) {
-        final progress = duration == null || duration! <= Duration.zero
-            ? null
-            : (position.inMilliseconds / duration!.inMilliseconds)
-                  .clamp(0, 1)
-                  .toDouble();
-        return LinearProgressIndicator(
-          value: progress,
-          minHeight: 2.5,
-          backgroundColor: const Color(0xFF242632),
-          valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF1E7BF6)),
-        );
-      },
+    return LinearProgressIndicator(
+      value: _progress,
+      minHeight: 2.5,
+      backgroundColor: const Color(0xFF242632),
+      valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF1E7BF6)),
     );
+  }
+
+  @override
+  void dispose() {
+    unawaited(_subscription?.cancel());
+    super.dispose();
   }
 }
 
