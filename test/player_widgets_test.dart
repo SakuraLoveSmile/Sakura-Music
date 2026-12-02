@@ -31,14 +31,16 @@ class _TestAudioPlayerService implements AudioPlayerService {
   _TestAudioPlayerService();
 
   final _controller = StreamController<PlayerSnapshot>.broadcast();
+  PlayerSnapshot? _currentSnapshot;
 
   @override
   Stream<PlayerSnapshot> get snapshot => _controller.stream;
 
   @override
-  PlayerSnapshot? get currentSnapshot => null;
+  PlayerSnapshot? get currentSnapshot => _currentSnapshot;
 
   void emit(PlayerSnapshot state) {
+    _currentSnapshot = state;
     _controller.add(state);
   }
 
@@ -163,6 +165,281 @@ void main() {
     expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
     expect(find.byIcon(Icons.skip_next_rounded), findsOneWidget);
     expect(find.byIcon(Icons.queue_music_rounded), findsOneWidget);
+  });
+
+  testWidgets(
+    'MiniPlayerBar progress follows snapshots instead of scheduling frames',
+    (WidgetTester tester) async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final service = _TestAudioPlayerService();
+      addTearDown(service.dispose);
+
+      service.emit(
+        const PlayerSnapshot(
+          status: PlayerStatus.ready,
+          playing: true,
+          currentItem: sampleItem,
+          position: Duration(minutes: 1),
+          duration: Duration(minutes: 3, seconds: 45),
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(database),
+            serversProvider.overrideWithValue(
+              const AsyncValue.data(<Server>[]),
+            ),
+            starredProvider.overrideWith(() => _FakeStarredNotifier()),
+          ],
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            locale: const Locale('zh'),
+            home: Scaffold(body: MiniPlayerBar(service: service)),
+          ),
+        ),
+      );
+
+      LinearProgressIndicator progressBar() =>
+          tester.widget<LinearProgressIndicator>(
+            find.byType(LinearProgressIndicator),
+          );
+
+      expect(find.text('Test Song Title'), findsOneWidget);
+      // The first frame renders the snapshot position, not a ticker estimate.
+      expect(progressBar().value, closeTo(60 / 225, 1e-9));
+
+      // The fake starred lookup resolves through one extra provider frame; drain
+      // it so the assertions below measure playback scheduling after first render.
+      await tester.pump();
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      service.emit(
+        const PlayerSnapshot(
+          status: PlayerStatus.ready,
+          playing: true,
+          currentItem: sampleItem,
+          position: Duration(minutes: 2),
+          duration: Duration(minutes: 3, seconds: 45),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(progressBar().value, closeTo(120 / 225, 1e-9));
+
+      // Playing on a static page must not keep requesting frames.
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    },
+  );
+
+  Widget miniPlayerHarness(
+    _TestAudioPlayerService service,
+    AppDatabase database,
+  ) {
+    return ProviderScope(
+      overrides: [
+        databaseProvider.overrideWithValue(database),
+        serversProvider.overrideWithValue(const AsyncValue.data(<Server>[])),
+        starredProvider.overrideWith(() => _FakeStarredNotifier()),
+      ],
+      child: MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('zh'),
+        home: Scaffold(body: MiniPlayerBar(service: service)),
+      ),
+    );
+  }
+
+  LinearProgressIndicator miniPlayerProgressBar(WidgetTester tester) => tester
+      .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
+
+  testWidgets(
+    'MiniPlayerBar keeps an empty track when the source has no duration',
+    (WidgetTester tester) async {
+      final database = AppDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final service = _TestAudioPlayerService();
+      addTearDown(service.dispose);
+
+      // Internet radio carries no item duration and the engine reports none.
+      const radioItem = PlayableItem(
+        id: 'radio-1',
+        title: 'Internet Radio',
+        streamUrl: 'http://localhost/radio',
+      );
+      expect(radioItem.duration, isNull);
+      service.emit(
+        const PlayerSnapshot(
+          status: PlayerStatus.ready,
+          playing: true,
+          currentItem: radioItem,
+          position: Duration(seconds: 42),
+        ),
+      );
+
+      await tester.pumpWidget(miniPlayerHarness(service, database));
+      await tester.pump();
+
+      expect(find.text('Internet Radio'), findsOneWidget);
+      // A null value would make this an indeterminate bar whose internal
+      // controller repeats forever; the empty track stays deterministic.
+      final progress = miniPlayerProgressBar(tester);
+      expect(progress.value, isNotNull);
+      expect(progress.value, 0.0);
+      expect(progress.minHeight, 2.5);
+
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    },
+  );
+
+  testWidgets('MiniPlayerBar freezes progress when playback pauses', (
+    WidgetTester tester,
+  ) async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final service = _TestAudioPlayerService();
+    addTearDown(service.dispose);
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: true,
+        currentItem: sampleItem,
+        position: Duration(minutes: 1),
+        duration: Duration(minutes: 3, seconds: 45),
+      ),
+    );
+    await tester.pumpWidget(miniPlayerHarness(service, database));
+    await tester.pump();
+
+    expect(miniPlayerProgressBar(tester).value, closeTo(60 / 225, 1e-9));
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: false,
+        currentItem: sampleItem,
+        position: Duration(minutes: 1),
+        duration: Duration(minutes: 3, seconds: 45),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+    expect(miniPlayerProgressBar(tester).value, closeTo(60 / 225, 1e-9));
+
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
+
+  testWidgets('MiniPlayerBar recomputes progress when the track changes', (
+    WidgetTester tester,
+  ) async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final service = _TestAudioPlayerService();
+    addTearDown(service.dispose);
+
+    const nextItem = PlayableItem(
+      id: 'song-2',
+      title: 'Second Song Title',
+      artist: 'Second Artist',
+      streamUrl: 'http://localhost/stream-2',
+      duration: Duration(minutes: 2),
+    );
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: true,
+        currentItem: sampleItem,
+        position: Duration(minutes: 1),
+        duration: Duration(minutes: 3, seconds: 45),
+      ),
+    );
+    await tester.pumpWidget(miniPlayerHarness(service, database));
+    await tester.pump();
+
+    expect(miniPlayerProgressBar(tester).value, closeTo(60 / 225, 1e-9));
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: true,
+        currentItem: nextItem,
+        position: Duration(seconds: 30),
+        duration: Duration(minutes: 2),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Second Song Title'), findsOneWidget);
+    expect(find.text('Second Artist'), findsOneWidget);
+    expect(find.text('Test Song Title'), findsNothing);
+    expect(miniPlayerProgressBar(tester).value, closeTo(30 / 120, 1e-9));
+
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
+
+  testWidgets('MiniPlayerBar follows seek snapshots without interpolating', (
+    WidgetTester tester,
+  ) async {
+    final database = AppDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final service = _TestAudioPlayerService();
+    addTearDown(service.dispose);
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: true,
+        currentItem: sampleItem,
+        position: Duration(minutes: 1),
+        duration: Duration(minutes: 3, seconds: 45),
+      ),
+    );
+    await tester.pumpWidget(miniPlayerHarness(service, database));
+    await tester.pump();
+
+    expect(miniPlayerProgressBar(tester).value, closeTo(60 / 225, 1e-9));
+
+    service.emit(
+      const PlayerSnapshot(
+        status: PlayerStatus.ready,
+        playing: true,
+        currentItem: sampleItem,
+        position: Duration(minutes: 3),
+        duration: Duration(minutes: 3, seconds: 45),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    // The jumped position is rendered by the snapshot frame, not a ticker.
+    expect(miniPlayerProgressBar(tester).value, closeTo(180 / 225, 1e-9));
+
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.binding.hasScheduledFrame, isFalse);
   });
 
   testWidgets(
